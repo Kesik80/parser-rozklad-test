@@ -1,6 +1,10 @@
 {
+  "regions": ["fra1"],
   "functions": {
-    "api/fetch-timetable.js": { "maxDuration": 60 },
-    "api/fetch-station.js":   { "maxDuration": 30 }
+    "api/batch.js":              { "maxDuration": 60 },
+    "api/fetch-timetable.js":    { "maxDuration": 30 },
+    "api/fetch-timetable-sw.js": { "maxDuration": 60 },
+    "api/fetch-station.js":      { "maxDuration": 30 },
+    "api/fetch-station-sw.js":   { "maxDuration": 30 }
   }
 }

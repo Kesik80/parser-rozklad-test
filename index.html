@@ -100,8 +100,8 @@ pre { background:var(--bg-2); border-radius:8px; padding:10px; font-size:11px; c
 
   <label>Джерело даних</label>
   <select id="dataSource" onchange="onSearchStationChange()">
-    <option value="poizdato">poizdato.net (без проксі, швидко)</option>
-    <option value="swrailway">swrailway.gov.ua (через ScrapingBee)</option>
+    <option value="swrailway">swrailway.gov.ua (основне, через ScrapingBee)</option>
+    <option value="poizdato">poizdato.net (резервне, без проксі)</option>
   </select>
 
   <label>Маршрут</label>
@@ -119,6 +119,10 @@ pre { background:var(--bg-2); border-radius:8px; padding:10px; font-size:11px; c
   <label style="display:flex;align-items:center;gap:6px;margin-top:10px;cursor:pointer;">
     <input type="checkbox" id="forceRefresh" style="width:auto;accent-color:var(--accent);">
     <span style="font-size:13px;color:var(--label-2);">Ігнорувати кеш (примусово оновити з сайту)</span>
+  </label>
+  <label style="display:flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer;">
+    <input type="checkbox" id="autoFallback" checked style="width:auto;accent-color:var(--accent);">
+    <span style="font-size:13px;color:var(--label-2);">Автоматично перемикатись на резервне джерело при збоях</span>
   </label>
   <label style="display:flex;align-items:center;gap:6px;margin-top:6px;cursor:pointer;">
     <input type="checkbox" id="includeSpecial" style="width:auto;accent-color:var(--accent);">
@@ -240,6 +244,7 @@ function findTime(stations, wanted, useArr = false) {
 
 /* ========== INIT ========== */
 function onSearchStationChange() {
+  _slugRouteMap = {};
   document.getElementById('tids').value = '';
   document.getElementById('tidsStatus').style.display = 'none';
 }
@@ -251,82 +256,108 @@ function getTids() {
     .split(/[\s,\n]+/).map(s => s.trim()).filter(Boolean);
 }
 
-/* ========== AUTO LOAD SLUGS ========== */
-let _slugRouteMap = {}; // slug -> 'tereschky' | 'kopily'
+/* ========== HELPERS ========== */
+const apiSource = s => (s === 'swrailway' ? 'sw' : 'poizdato');
+const otherSource = s => (s === 'swrailway' ? 'poizdato' : 'swrailway');
+const fallbackOn = () => document.getElementById('autoFallback').checked;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function autoLoadTids() {
-  const mode = getMode();
-  const source = getSource();
-  const statusEl = document.getElementById('tidsStatus');
-  statusEl.style.display = 'block';
-  statusEl.style.color = 'var(--accent)';
-
-  const keys = mode === 'both' ? ['tereschky', 'kopily'] : [mode];
-  const allSlugs = [];
-  const allNums = [];
-  _slugRouteMap = {};
-
-  const refresh = document.getElementById('forceRefresh').checked;
-  const includeSpecial = document.getElementById('includeSpecial').checked;
-
-  for (const key of keys) {
-    statusEl.textContent = `⏳ Завантажую список поїздів (${key})...`;
-    try {
-      let url, idField;
-      if (source === 'poizdato') {
-        url = `/api/fetch-station?station=${PRESETS[key].poizdato.station}`
-          + (refresh ? '&refresh=1' : '')
-          + (includeSpecial ? '&includeSpecial=1' : '');
-        idField = 'slug';
-      } else {
-        url = `/api/fetch-station-sw?sid=${PRESETS[key].swrailway.sid}` + (refresh ? '&refresh=1' : '');
-        idField = 'tid';
-      }
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (!data.trains?.length) throw new Error('Поїзди не знайдені');
-      data.trains.forEach(t => {
-        const id = String(t[idField]);
-        if (!allSlugs.includes(id)) {
-          allSlugs.push(id);
-          allNums.push(t.trainNum);
-          _slugRouteMap[id] = key;
-        }
-      });
-    } catch(e) {
-      statusEl.style.color = 'var(--red)';
-      statusEl.textContent = `❌ ${e.message}`;
-      return;
-    }
-  }
-
-  document.getElementById('tids').value = allSlugs.join(', ');
-  statusEl.style.color = 'var(--green)';
-  statusEl.textContent = `✅ Знайдено ${allSlugs.length} поїздів: ${allNums.join(', ')}`;
+function fmtDT(iso) {
+  const d = new Date(iso);
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-/* ========== FETCH ========== */
-async function fetchTrain(id, attempt = 0) {
+async function fetchJson(url, retries = 0) {
   try {
-    const refresh = document.getElementById('forceRefresh').checked;
-    const source = getSource();
-    const url = source === 'poizdato'
-      ? `/api/fetch-timetable?slug=${encodeURIComponent(id)}` + (refresh ? '&refresh=1' : '')
-      : `/api/fetch-timetable-sw?tid=${encodeURIComponent(id)}` + (refresh ? '&refresh=1' : '');
     const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } catch(e) {
-    if (attempt < 2) {
-      await new Promise(r => setTimeout(r, 1000));
-      return fetchTrain(id, attempt + 1);
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) {}
+      throw new Error(msg);
     }
+    return await res.json();
+  } catch (e) {
+    if (retries > 0) { await sleep(800); return fetchJson(url, retries - 1); }
     throw e;
   }
 }
 
-// Визначаємо маршрут поїзда за назвами станцій у його розкладі (fallback, якщо autoLoad не викликався)
+// Обмежений паралелізм
+async function runPool(items, limit, fn) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length) await fn(queue.shift());
+  }));
+}
+
+/* ========== AUTO LOAD SLUGS ========== */
+let _slugRouteMap = {}; // id -> 'tereschky' | 'kopily'
+
+// Списки поїздів для обраного режиму, обидва маршрути паралельно
+async function loadStationLists(source, mode) {
+  const keys = mode === 'both' ? ['tereschky', 'kopily'] : [mode];
+  const refresh = document.getElementById('forceRefresh').checked;
+  const includeSpecial = document.getElementById('includeSpecial').checked;
+  const idField = source === 'poizdato' ? 'slug' : 'tid';
+
+  const lists = await Promise.all(keys.map(async key => {
+    const url = source === 'poizdato'
+      ? `/api/fetch-station?station=${PRESETS[key].poizdato.station}`
+        + (refresh ? '&refresh=1' : '') + (includeSpecial ? '&includeSpecial=1' : '')
+      : `/api/fetch-station-sw?sid=${PRESETS[key].swrailway.sid}` + (refresh ? '&refresh=1' : '');
+    const data = await fetchJson(url, 1);
+    if (!data.trains?.length) throw new Error(`Поїзди не знайдені (${key})`);
+    return { key, trains: data.trains };
+  }));
+
+  const ids = [], nums = [], routeMap = {};
+  lists.forEach(({ key, trains }) => trains.forEach(t => {
+    const id = String(t[idField]);
+    if (!(id in routeMap)) { routeMap[id] = key; ids.push(id); nums.push(t.trainNum); }
+  }));
+  return { ids, nums, routeMap };
+}
+
+// Основне джерело, а якщо воно не відповіло — резервне (якщо увімкнено)
+async function autoLoadWithFallback() {
+  const primary = getSource();
+  const order = fallbackOn() ? [primary, otherSource(primary)] : [primary];
+  let lastErr;
+  for (const src of order) {
+    try {
+      const r = await loadStationLists(src, getMode());
+      if (src !== primary) document.getElementById('dataSource').value = src; // без onchange
+      return { ...r, source: src, switchedFrom: src !== primary ? primary : null };
+    } catch (e) {
+      console.warn(`список (${src}):`, e.message);
+      lastErr = e;
+    }
+  }
+  throw lastErr;
+}
+
+async function autoLoadTids() {
+  const statusEl = document.getElementById('tidsStatus');
+  statusEl.style.display = 'block';
+  statusEl.style.color = 'var(--accent)';
+  statusEl.textContent = `⏳ Завантажую список поїздів (${getSource()})...`;
+  try {
+    const r = await autoLoadWithFallback();
+    _slugRouteMap = r.routeMap;
+    document.getElementById('tids').value = r.ids.join(', ');
+    statusEl.style.color = 'var(--green)';
+    statusEl.textContent = `✅ Знайдено ${r.ids.length} поїздів (${r.source}): ${r.nums.join(', ')}`
+      + (r.switchedFrom ? ` — ${r.switchedFrom} не відповів, використано резервне джерело` : '');
+    return r;
+  } catch (e) {
+    statusEl.style.color = 'var(--red)';
+    statusEl.textContent = `❌ ${e.message}`;
+    return null;
+  }
+}
+
+/* ========== FETCH ========== */
+// Визначаємо маршрут поїзда за назвами станцій у його розкладі (fallback, якщо список не завантажували)
 function guessRoute(stations) {
   const names = stations.map(s => s.name);
   if (names.some(n => n.includes('Терешки'))) return 'tereschky';
@@ -334,10 +365,42 @@ function guessRoute(stations) {
   return null;
 }
 
-/* ========== STATE ========== */
-let _state = { mode: null, results: [], failedSlugs: [] };
+function buildResult(id, data, source) {
+  const routeKey = _slugRouteMap[id] || guessRoute(data.stations || []);
+  if (!routeKey) throw new Error('Невідомий маршрут для цього поїзда');
 
-function setStatus(msg, type='info') {
+  const preset = PRESETS[routeKey];
+  const times = {};
+  let direction;
+
+  if (source === 'poizdato') {
+    const timesMap = {};
+    (data.stations || []).forEach(s => { timesMap[s.name] = s; });
+    preset.stations.forEach(st => {
+      const s = timesMap[st];
+      times[st] = s ? (s.dep || s.arr || '-') : '-';
+    });
+    // Напрямок визначаємо по тому, чи є відправлення чи прибуття на Полтаві-Південній
+    const poltava = timesMap['Полтава-Південна'];
+    direction = (poltava && poltava.arr && !poltava.dep) ? 'toward' : 'away';
+  } else {
+    // swrailway: напрямок за парністю номера поїзда, станції — через нечітке співставлення (STATION_MAP)
+    const trainNum = parseInt(data.trainNum) || 0;
+    const isOdd = trainNum % 2 === 1;
+    const towardIsOdd = preset.towardParity === 'odd';
+    direction = (isOdd === towardIsOdd) ? 'toward' : 'away';
+    const poltavaIsDestination = direction === 'toward';
+    preset.stations.forEach(st => {
+      times[st] = findTime(data.stations || [], getStationSearch(st), getStationUseArr(st, poltavaIsDestination));
+    });
+  }
+  return { slug: id, trainNum: data.trainNum, times, routeKey, direction };
+}
+
+/* ========== STATE ========== */
+let _state = { mode: null, source: null, results: [], failedSlugs: [], oldest: null };
+
+function setStatus(msg, type = 'info') {
   const el = document.getElementById('status');
   el.textContent = msg;
   el.className = 'status ' + type;
@@ -347,117 +410,154 @@ function setProgress(pct) {
   document.getElementById('progressFill').style.width = pct + '%';
 }
 
+// Пакетне завантаження: кілька поїздів за один запит (/api/batch), невдалі — одна автоматична друга спроба
+async function fetchAll(ids, source, refresh) {
+  const api = apiSource(source);
+  const ok = [], failed = [], stamps = [];
+  const total = ids.length;
+  const chunkSize = source === 'swrailway' ? 12 : 10;
+  const parallel = source === 'swrailway' ? 1 : 2; // ScrapingBee має ліміт паралельних запитів
+
+  const progress = () => {
+    const n = ok.length + failed.length;
+    setProgress(10 + Math.round(n / total * 85));
+    setStatus(`Завантажую (${source})... ${n}/${total}`, 'info');
+  };
+
+  let pending = [...ids];
+  for (let pass = 0; pass < 2 && pending.length; pass++) {
+    if (pass) { setStatus(`Повторюю невдалі (${pending.length})...`, 'info'); await sleep(1500); }
+    const retry = [];
+    const chunks = [];
+    for (let i = 0; i < pending.length; i += chunkSize) chunks.push(pending.slice(i, i + chunkSize));
+
+    await runPool(chunks, parallel, async ch => {
+      let data;
+      try {
+        data = await fetchJson(`/api/batch?source=${api}&ids=${ch.map(encodeURIComponent).join(',')}`
+          + (refresh && pass === 0 ? '&refresh=1' : ''));
+      } catch (e) {
+        console.warn('batch:', e.message);
+        retry.push(...ch);
+        return;
+      }
+      ch.forEach(id => {
+        const d = data.results && data.results[id];
+        if (!d) { console.warn(`id=${id}:`, data.errors && data.errors[id]); retry.push(id); return; }
+        try {
+          ok.push(buildResult(id, d, source));
+          if (d.fetchedAt) stamps.push(d.fetchedAt);
+        } catch (e) {
+          console.warn(`id=${id}:`, e.message);
+          failed.push(id); // повтор не допоможе
+        }
+      });
+      progress();
+    });
+    pending = retry;
+  }
+  failed.push(...pending);
+  stamps.sort();
+  return { ok, failed, oldest: stamps[0] || null };
+}
+
+function showFinalStatus(switchedFrom) {
+  const total = _state.results.length;
+  const failed = _state.failedSlugs.length;
+  let note = '';
+  if (switchedFrom) note += ` ℹ️ ${switchedFrom} не відповів — дані з ${_state.source}.`;
+  if (_state.oldest && Date.now() - Date.parse(_state.oldest) > 3600 * 1000) {
+    note += ` Частина даних із кешу (найстарші від ${fmtDT(_state.oldest)}); для свіжих увімкніть «Ігнорувати кеш».`;
+  }
+  const retryBtn = document.getElementById('retryBtn');
+  if (!total) {
+    setStatus('Нічого не вдалось завантажити' + note, 'error');
+  } else if (failed > 0) {
+    setStatus(`✅ Завантажено ${total} поїздів. Не вдалось: ${failed}.` + note, 'ok');
+    retryBtn.textContent = `🔄 Дозавантажити (${failed} поїздів)`;
+    retryBtn.style.display = 'block';
+    return;
+  } else {
+    setStatus(`✅ Всі ${total} поїздів завантажено.` + note, 'ok');
+  }
+  retryBtn.style.display = 'none';
+}
+
 async function startParsing() {
-  const slugs = getTids();
-  const mode = getMode();
-  if (!slugs.length) { setStatus('Введіть поїзди (або натисніть "Завантажити автоматично")', 'error'); return; }
-  _state = { mode, results: [], failedSlugs: [] };
-  document.getElementById('output').innerHTML = '';
-  document.getElementById('retryBtn').style.display = 'none';
-  document.getElementById('copyAllBtn').style.display = 'none';
-  document.getElementById('saveFileBtn').style.display = 'none';
-  await runFetch(slugs);
+  const parseBtn = document.getElementById('parseBtn');
+  parseBtn.disabled = true;
+  try {
+    const mode = getMode();
+    const refresh = document.getElementById('forceRefresh').checked;
+    let source = getSource();
+    let ids = getTids();
+    let switchedFrom = null;
+
+    document.getElementById('output').innerHTML = '';
+    document.getElementById('retryBtn').style.display = 'none';
+    document.getElementById('copyAllBtn').style.display = 'none';
+    document.getElementById('saveFileBtn').style.display = 'none';
+    _state = { mode, source, results: [], failedSlugs: [], oldest: null };
+    setProgress(5);
+
+    if (!ids.length) { // список не завантажували — робимо це автоматично
+      setStatus('⏳ Завантажую список поїздів...', 'info');
+      const r = await autoLoadTids();
+      if (!r) { setProgress(0); setStatus('Не вдалось завантажити список поїздів', 'error'); return; }
+      ids = r.ids; source = r.source; switchedFrom = r.switchedFrom;
+    }
+
+    let res = await fetchAll(ids, source, refresh);
+
+    // більше половини невдач — пробуємо резервне джерело
+    if (fallbackOn() && res.failed.length * 2 > ids.length) {
+      const alt = otherSource(source);
+      setStatus(`⚠️ ${source} дає збої (${res.failed.length}/${ids.length}). Пробую ${alt}...`, 'info');
+      try {
+        const r2 = await loadStationLists(alt, mode);
+        const res2 = await fetchAll(r2.ids, alt, refresh);
+        if (res2.ok.length > res.ok.length) {
+          res = res2; switchedFrom = source; source = alt; ids = r2.ids;
+          _slugRouteMap = r2.routeMap;
+          document.getElementById('dataSource').value = alt;
+          document.getElementById('tids').value = ids.join(', ');
+        }
+      } catch (e) {
+        console.warn(`резервне (${alt}):`, e.message);
+      }
+    }
+
+    _state = { mode, source, results: res.ok, failedSlugs: res.failed, oldest: res.oldest };
+    setProgress(0);
+    renderAll();
+    showFinalStatus(switchedFrom);
+  } finally {
+    setProgress(0);
+    parseBtn.disabled = false;
+  }
 }
 
 async function retryFailed() {
   if (!_state.failedSlugs.length) return;
-  const slugs = [..._state.failedSlugs];
-  _state.failedSlugs = [];
+  const parseBtn = document.getElementById('parseBtn');
+  parseBtn.disabled = true;
   document.getElementById('retryBtn').style.display = 'none';
-  await runFetch(slugs);
-}
-
-// Обмежений паралелізм
-async function fetchWithLimit(items, concurrency, onEach) {
-  const queue = [...items];
-  const results = [];
-  async function worker() {
-    while (queue.length) {
-      const item = queue.shift();
-      results.push(await onEach(item));
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
-  return results;
-}
-
-async function runFetch(slugs) {
-  document.getElementById('parseBtn').disabled = true;
-  setStatus(`Завантажую ${slugs.length} поїздів (макс. 4 паралельно)...`, 'info');
-  setProgress(10);
-
-  let done = 0;
-  const source = getSource();
-  const allResults = await fetchWithLimit(slugs, 4, async id => {
-    try {
-      const data = await fetchTrain(id);
-      const routeKey = _slugRouteMap[id] || guessRoute(data.stations || []);
-      if (!routeKey) throw new Error('Невідомий маршрут для цього поїзда');
-
-      const preset = PRESETS[routeKey];
-      let times = {};
-      let direction;
-
-      if (source === 'poizdato') {
-        const timesMap = {};
-        (data.stations || []).forEach(s => { timesMap[s.name] = s; });
-        preset.stations.forEach(st => {
-          const s = timesMap[st];
-          times[st] = s ? (s.dep || s.arr || '-') : '-';
-        });
-        // Напрямок визначаємо по тому, чи є відправлення чи прибуття на Полтаві-Південній
-        const poltava = timesMap['Полтава-Південна'];
-        direction = (poltava && poltava.arr && !poltava.dep) ? 'toward' : 'away';
-      } else {
-        // swrailway: напрямок за парністю номера поїзда, станції — через нечітке співставлення (STATION_MAP)
-        const trainNum = parseInt(data.trainNum) || 0;
-        const isOdd = trainNum % 2 === 1;
-        const towardIsOdd = preset.towardParity === 'odd';
-        direction = (isOdd === towardIsOdd) ? 'toward' : 'away';
-        const poltavaIsDestination = direction === 'toward';
-        preset.stations.forEach(st => {
-          times[st] = findTime(data.stations || [], getStationSearch(st), getStationUseArr(st, poltavaIsDestination));
-        });
-      }
-
-      done++;
-      setProgress(10 + Math.round(done / slugs.length * 85));
-      setStatus(`Завантажую... ${done}/${slugs.length}`, 'info');
-      return { slug: id, trainNum: data.trainNum, times, routeKey, direction };
-    } catch(e) {
-      console.warn(`id=${id}:`, e.message);
-      done++;
-      setProgress(10 + Math.round(done / slugs.length * 85));
-      return { slug: id, failed: true };
-    }
-  });
-
-  allResults.forEach(r => {
-    if (!r) return;
-    if (r.failed) {
-      _state.failedSlugs.push(r.slug);
-    } else {
+  try {
+    const refresh = document.getElementById('forceRefresh').checked;
+    const res = await fetchAll([..._state.failedSlugs], _state.source, refresh);
+    res.ok.forEach(r => {
       _state.results = _state.results.filter(x => x.slug !== r.slug);
       _state.results.push(r);
-    }
-  });
-
-  setProgress(0);
-  renderAll();
-
-  const total = _state.results.length;
-  const failed = _state.failedSlugs.length;
-  if (!total) {
-    setStatus('Нічого не вдалось завантажити', 'error');
-  } else if (failed > 0) {
-    setStatus(`✅ Завантажено ${total} поїздів. Не вдалось: ${failed}.`, 'ok');
-    const btn = document.getElementById('retryBtn');
-    btn.textContent = `🔄 Дозавантажити (${failed} поїздів)`;
-    btn.style.display = 'block';
-  } else {
-    setStatus(`✅ Всі ${total} поїздів завантажено.`, 'ok');
+    });
+    _state.failedSlugs = res.failed;
+    if (res.oldest && (!_state.oldest || res.oldest < _state.oldest)) _state.oldest = res.oldest;
+    setProgress(0);
+    renderAll();
+    showFinalStatus(null);
+  } finally {
+    setProgress(0);
+    parseBtn.disabled = false;
   }
-  document.getElementById('parseBtn').disabled = false;
 }
 
 /* ========== RENDER ========== */
@@ -582,5 +682,6 @@ function saveAllToFile() {
   setTimeout(() => btn.textContent = '💾 Зберегти routes-data.js', 2000);
 }
 </script>
+<script src="console.js"></script>
 </body>
 </html>

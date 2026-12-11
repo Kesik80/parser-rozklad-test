@@ -4,10 +4,8 @@
 // GET /api/fetch-station?station=tereshky&refresh=1   — обхід кешу
 // GET /api/fetch-station?station=tereshky&debug=1     — діагностика парсингу
 
-import { Redis } from '@upstash/redis';
+import { redis, CACHE_TTL } from './_lib.js';
 
-const redis = Redis.fromEnv();
-const CACHE_TTL = 60 * 60 * 24; // 24 години
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -25,7 +23,7 @@ export default async function handler(req, res) {
   if (!forceRefresh) {
     try {
       const cached = await redis.get(cacheKey);
-      if (cached) {
+      if (cached && cached.trains && cached.trains.length) {
         res.setHeader('X-Cache', 'HIT');
         res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate');
         return res.status(200).json(cached);
@@ -40,7 +38,7 @@ export default async function handler(req, res) {
   let html;
   try {
     const response = await fetch(targetUrl, {
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(12000),
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36' }
     });
     if (!response.ok) {
@@ -89,12 +87,14 @@ export default async function handler(req, res) {
     });
   }
 
-  const result = { station, trains };
+  const result = { station, trains, fetchedAt: new Date().toISOString() };
 
-  try {
-    await redis.set(cacheKey, result, { ex: CACHE_TTL });
-  } catch (e) {
-    console.warn('Redis SET помилка:', e.message);
+  if (trains.length > 0) {
+    try {
+      await redis.set(cacheKey, result, { ex: CACHE_TTL });
+    } catch (e) {
+      console.warn('Redis SET помилка:', e.message);
+    }
   }
 
   res.setHeader('X-Cache', 'MISS');

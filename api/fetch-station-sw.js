@@ -2,10 +2,8 @@
 // Джерело: swrailway.gov.ua (через ScrapingBee)
 // GET /api/fetch-station-sw?sid=2803
 
-import { Redis } from '@upstash/redis';
+import { redis, CACHE_TTL } from './_lib.js';
 
-const redis = Redis.fromEnv();
-const CACHE_TTL = 60 * 60 * 24;
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -22,7 +20,7 @@ export default async function handler(req, res) {
   if (!forceRefresh) {
     try {
       const cached = await redis.get(cacheKey);
-      if (cached) {
+      if (cached && cached.trains && cached.trains.length) {
         res.setHeader('X-Cache', 'HIT');
         res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate');
         return res.status(200).json(cached);
@@ -42,7 +40,7 @@ export default async function handler(req, res) {
 
   let html;
   try {
-    const response = await fetch(proxyUrl, { signal: AbortSignal.timeout(25000) });
+    const response = await fetch(proxyUrl, { signal: AbortSignal.timeout(18000) });
     if (!response.ok) {
       const errText = await response.text();
       return res.status(502).json({ error: `ScrapingBee відповів ${response.status}`, detail: errText.slice(0, 200) });
@@ -77,12 +75,14 @@ export default async function handler(req, res) {
     return res.status(200).json({ sid, totalLinksFound: allTids.size, parsedTrains: trains.length, missingTids, trains });
   }
 
-  const result = { sid, trains };
+  const result = { sid, trains, fetchedAt: new Date().toISOString() };
 
-  try {
-    await redis.set(cacheKey, result, { ex: CACHE_TTL });
-  } catch (e) {
-    console.warn('Redis SET помилка:', e.message);
+  if (trains.length > 0) {
+    try {
+      await redis.set(cacheKey, result, { ex: CACHE_TTL });
+    } catch (e) {
+      console.warn('Redis SET помилка:', e.message);
+    }
   }
 
   res.setHeader('X-Cache', 'MISS');
